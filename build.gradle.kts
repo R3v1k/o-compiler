@@ -11,6 +11,7 @@ repositories {
 }
 
 dependencies {
+    implementation("ca.mcgill.sable:jasmin:3.0.3")
     testImplementation(kotlin("test"))
 }
 

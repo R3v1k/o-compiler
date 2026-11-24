@@ -53,11 +53,30 @@ class Scope(val parent: Scope? = null) {
 /** Read-only analysis information kept outside the original AST. Expressions use identity keys. */
 class SemanticModel internal constructor(
     expressionTypes: Map<Expr, OType>,
-    private val baseClasses: Map<String, String?>
+    private val baseClasses: Map<String, String?>,
+    classes: Map<String, ClassSymbol> = emptyMap(),
+    methodCalls: Map<Expr, ResolvedMethod> = emptyMap(),
+    constructorCalls: Map<Call, ResolvedConstructor> = emptyMap(),
+    fieldAccesses: Map<Expr, ResolvedField> = emptyMap(),
+    assignmentFields: Map<Assignment, ResolvedField> = emptyMap(),
+    classReferences: Set<Name> = emptySet()
 ) {
     private val types = IdentityHashMap<Expr, OType>().apply { putAll(expressionTypes) }
+    internal val classes: Map<String, ClassSymbol> = classes.toMap()
+    private val methods = IdentityHashMap<Expr, ResolvedMethod>().apply { putAll(methodCalls) }
+    private val constructors = IdentityHashMap<Call, ResolvedConstructor>().apply { putAll(constructorCalls) }
+    private val fields = IdentityHashMap<Expr, ResolvedField>().apply { putAll(fieldAccesses) }
+    private val assignments = IdentityHashMap<Assignment, ResolvedField>().apply { putAll(assignmentFields) }
+    private val classNames = IdentityHashMap<Name, Boolean>().apply {
+        classReferences.forEach { put(it, true) }
+    }
 
     fun typeOf(expression: Expr): OType? = types[expression]
+    internal fun methodCall(expression: Expr): ResolvedMethod? = methods[expression]
+    internal fun constructorCall(expression: Call): ResolvedConstructor? = constructors[expression]
+    internal fun fieldAccess(expression: Expr): ResolvedField? = fields[expression]
+    internal fun assignmentField(statement: Assignment): ResolvedField? = assignments[statement]
+    internal fun isClassReference(expression: Name): Boolean = classNames.containsKey(expression)
 
     /** No implicit Integer/Real conversion; primitive conversions are library calls. */
     fun isAssignable(expected: OType, actual: OType): Boolean {
@@ -74,6 +93,22 @@ class SemanticModel internal constructor(
         return false
     }
 }
+
+/** The selected declaration and its substituted source types; backend descriptors use [symbol]. */
+internal data class ResolvedMethod(
+    val owner: String,
+    val symbol: MethodSymbol,
+    val parameters: List<OType>,
+    val returnType: OType
+)
+
+internal data class ResolvedConstructor(
+    val type: OType,
+    val parameters: List<OType>,
+    val symbol: ConstructorSymbol
+)
+
+internal data class ResolvedField(val owner: String, val name: String, val type: OType, val isStatic: Boolean)
 
 internal data class MethodSymbol(
     val name: String,

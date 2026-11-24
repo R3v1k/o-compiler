@@ -1,0 +1,14 @@
+class Main is
+    method result(n: Integer) : Integer is
+        var a : 0
+        var b : 1
+        var i : 0
+        while i.Less(n) loop
+            var next : a.Plus(b)
+            a := b
+            b := next
+            i := i.Plus(1)
+        end
+        return a
+    end
+end

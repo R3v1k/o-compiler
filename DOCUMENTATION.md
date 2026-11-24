@@ -1,5 +1,9 @@
 # Project O — Lexical, Syntax, and Semantic Analysis; AST Optimization
 
+> Current status (November 2026): the complete pipeline now includes JVM code
+> generation and a standalone runtime. Earlier phase descriptions below are
+> historical; see section 25 and `docs/PHASE4_REPORT.md` for the final backend.
+
 Compiler Construction course, Innopolis University.
 Language **O**, implementation in Kotlin on the JVM.
 
@@ -1671,3 +1675,52 @@ also compares selected return values and side-effect counters across original
 and optimized programs; it is not a production language runtime. The process verifier
 checks the installed launcher against shipped examples and optimization demos.
 Final executed totals and build results are recorded in the Phase 3 report.
+
+
+## 25. JVM code generation and standalone execution
+
+`CodeGenerator.kt` consumes a validated AST and emits Jasmin for every source class.
+`SemanticModel` now records resolved declaration owners, raw signatures, specialized
+call types, constructor choices, fields, and class references using identity keys.
+The backend repeats semantic analysis after optimization. No parser changes were needed.
+
+`JvmNames.kt` maps user classes to `o/generated` and builtins to `o/runtime`.
+All O values are boxed references. Generic collection element signatures erase to
+OClass with generated casts on reads. Generic method overloads use injective name
+encoding; colliding constructor descriptors receive internal OInit marker parameters.
+Covariant overrides emit ancestor-return forwarding methods. Field accesses retain
+declaring owners, and lexical blocks allocate distinct local slots.
+
+The generator tracks actual stack effects and joins, emits labels and conditional
+jumps, preserves source/line metadata, and loads Real values by raw bit patterns.
+Constructors initialize fields in declaration order before running their body.
+A superclass's zero-argument constructor runs if present; otherwise its internal
+initializer initializes fields without running a parameterized constructor body.
+O has no super(arguments) syntax. Calls during initialization can still observe
+uninitialized later fields; interprocedural initialization proofs are not implemented.
+
+`ProgramCompiler.kt` embeds `ca.mcgill.sable:jasmin:3.0.3`, assembles all classes
+before publication, and copies the dependency-free Java runtime into the output.
+An ownership manifest hashes generated files, allowing safe incremental compilation
+and removal of unchanged stale classes while retaining unrelated or edited files.
+
+The runtime implements Class/AnyValue/AnyRef, Integer, Real, Boolean, Array, and List.
+Integers wrap at 32 bits; Real uses binary64; Boolean calls are eager. Arrays are
+one-based, mutable, and check bounds and initialization. Lists are persistent and
+Array.toList snapshots storage. Invalid operations produce runtime errors.
+
+New CLI flags: `--compile`, `--run`, `--out=DIR`, `--entry=CLASS`, `--arg=VALUE`,
+`--method=NAME`, and `--method-arg=VALUE`. A fresh JVM executes with `-Xverify:all`;
+the standalone command is `java -cp OUTPUT o.runtime.Runner Main --method=result`.
+The launcher accepts scalar arguments, prints a selected method's return value,
+and reports source frames on failure. Earlier modes and exit codes are preserved.
+
+Verification: `./gradlew clean build installDist` passes 373 tests. The installed
+CLI passes 49 earlier-stage checks plus 16 codegen checks in `scripts/verify_codegen.py`.
+Integration tests execute compiled programs before/after optimization and cover
+recursion, control flow, overloads, inheritance, generic erasure, runtime failures,
+source lines, output ownership, and all semantically valid legacy examples.
+See `docs/PHASE4_DEMO.md` and the report `output/pdf/phase4-report.pdf`.
+
+Assembler references: [Jasmin source](https://github.com/Sable/jasmin),
+[ClassFile API](https://javadoc.io/static/ca.mcgill.sable/jasmin/3.0.3/jasmin/ClassFile.html).

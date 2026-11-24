@@ -5,6 +5,8 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
@@ -29,6 +31,120 @@ class SemanticAnalyzerTest {
         val initializer = (program.classes.single().members[0] as VarDecl).init
         assertEquals(OType.REAL, result.model.typeOf(initializer))
         assertEquals(OType.BOOLEAN, result.model.typeOf((program.classes.single().members[1] as VarDecl).init))
+    }
+
+    @Test fun methodBindingsRecordSelectedDeclaringOwnerOnTheActualCall() {
+        val program = parse("""
+            class Base is method pick(x: Integer) : Integer => x end
+            class Derived extends Base is
+                method pick(x: Boolean) : Boolean => x
+                method use : Integer => this.pick(1)
+            end
+        """)
+        val model = SemanticAnalyzer().analyze(program).requireSuccess().model
+        val method = program.classes[1].members[1] as MethodDecl
+        val call = (method.body as MethodBody.Arrow).expr as Call
+        val binding = assertNotNull(model.methodCall(call))
+        assertEquals("Base", binding.owner)
+        assertEquals(listOf(OType.INTEGER), binding.parameters)
+        assertEquals(OType.INTEGER, binding.returnType)
+        assertSame(program.classes[0].members[0] as MethodDecl, binding.symbol.declaration)
+        assertNull(model.methodCall(call.copy())) // Equal data is not the same source node.
+    }
+
+    @Test fun bareImplicitAndExplicitZeroArgumentCallsHaveBindings() {
+        val program = parse("class A is method value : Integer => 1 method a : Integer => value method b : Integer => this.value end")
+        val model = SemanticAnalyzer().analyze(program).requireSuccess().model
+        for (member in program.classes.single().members.drop(1)) {
+            val expression = ((member as MethodDecl).body as MethodBody.Arrow).expr
+            assertEquals("value", assertNotNull(model.methodCall(expression)).symbol.name)
+            assertEquals("A", model.methodCall(expression)?.owner)
+        }
+    }
+
+    @Test fun overriddenMethodBindingUsesTheDerivedImplementation() {
+        val program = parse("class A is method f : Integer => 1 end class B extends A is method f : Integer => 2 method use : Integer => this.f() end")
+        val model = SemanticAnalyzer().analyze(program).requireSuccess().model
+        val expression = ((program.classes[1].members[1] as MethodDecl).body as MethodBody.Arrow).expr
+        val binding = assertNotNull(model.methodCall(expression))
+        assertEquals("B", binding.owner)
+        assertSame(program.classes[1].members[0] as MethodDecl, binding.symbol.declaration)
+    }
+
+    @Test fun genericMethodBindingsKeepRawAndSpecializedSignatures() {
+        val program = parse("class A is method f(a: Array[Integer]) : Integer => a.get(1) end")
+        val model = SemanticAnalyzer().analyze(program).requireSuccess().model
+        val expression = ((program.classes.single().members.single() as MethodDecl).body as MethodBody.Arrow).expr
+        val binding = assertNotNull(model.methodCall(expression))
+        assertEquals("Array", binding.owner)
+        assertEquals(OType.INTEGER, binding.returnType)
+        assertEquals("<element>", binding.symbol.returnType.name)
+        assertEquals(listOf(OType.INTEGER), binding.parameters)
+    }
+
+    @Test fun genericConstructorBindingsKeepRawAndSpecializedParameters() {
+        val program = parse("class A is var value : List[Boolean](true, 3) end")
+        val model = SemanticAnalyzer().analyze(program).requireSuccess().model
+        val expression = (program.classes.single().members.single() as VarDecl).init as Call
+        val binding = assertNotNull(model.constructorCall(expression))
+        assertEquals(OType("List", listOf(OType.BOOLEAN)), binding.type)
+        assertEquals(listOf(OType.BOOLEAN, OType.INTEGER), binding.parameters)
+        assertEquals("<element>", binding.symbol.parameters[0].name)
+        assertTrue(model.isClassReference(expression.callee as Name))
+    }
+
+    @Test fun unmatchedConstructorHasNeitherBindingNorSuccessfulExpressionType() {
+        val program = parse("class A is var value : Integer(true) end")
+        val result = SemanticAnalyzer().analyze(program)
+        val expression = (program.classes.single().members.single() as VarDecl).init as Call
+        assertFalse(result.isSuccess)
+        assertNull(result.model.constructorCall(expression))
+        assertEquals(OType.ERROR, result.model.typeOf(expression))
+    }
+
+    @Test fun fieldBindingsRetainInheritedDeclaringOwnerAndRespectLocalShadowing() {
+        val program = parse("""
+            class Base is var value : 1 end
+            class Derived extends Base is
+                method read : Integer => value
+                method readOther(other: Derived) : Integer => other.value
+                method shadow(value: Boolean) : Boolean => value
+                method set is value := 3 end
+                method local(value: Integer) is value := 3 end
+            end
+        """)
+        val model = SemanticAnalyzer().analyze(program).requireSuccess().model
+        val members = program.classes[1].members.filterIsInstance<MethodDecl>()
+        for (member in members.take(2)) {
+            val expression = (member.body as MethodBody.Arrow).expr
+            assertEquals(ResolvedField("Base", "value", OType.INTEGER, false), model.fieldAccess(expression))
+        }
+        assertNull(model.fieldAccess((members[2].body as MethodBody.Arrow).expr))
+        val fieldAssignment = (members[3].body as MethodBody.Block).statements.single() as Assignment
+        assertEquals("Base", assertNotNull(model.assignmentField(fieldAssignment)).owner)
+        val localAssignment = (members[4].body as MethodBody.Block).statements.single() as Assignment
+        assertNull(model.assignmentField(localAssignment))
+    }
+
+    @Test fun numericConstantsDistinguishClassAndInstanceReceivers() {
+        val program = parse("class A is var first : Integer.Min var second : 1.Max end")
+        val model = SemanticAnalyzer().analyze(program).requireSuccess().model
+        val first = (program.classes.single().members[0] as VarDecl).init as MemberAccess
+        val second = (program.classes.single().members[1] as VarDecl).init as MemberAccess
+        assertTrue(model.isClassReference(first.target as Name))
+        assertEquals(ResolvedField("Integer", "Min", OType.INTEGER, true), model.fieldAccess(first))
+        assertEquals(ResolvedField("Integer", "Max", OType.INTEGER, true), model.fieldAccess(second))
+    }
+
+    @Test fun modelExposesResolvedFieldTypesAndCompletedForwardDeclarations() {
+        val program = parse("class A is var x : true method f : Integer method f : Integer => 1 method use : Integer => f() end")
+        val model = SemanticAnalyzer().analyze(program).requireSuccess().model
+        val owner = assertNotNull(model.classes["A"])
+        assertEquals(OType.BOOLEAN, owner.fields["x"]?.type)
+        val implementation = program.classes.single().members[2] as MethodDecl
+        assertSame(implementation, owner.methods.first { it.name == "f" }.declaration)
+        val expression = ((program.classes.single().members[3] as MethodDecl).body as MethodBody.Arrow).expr
+        assertSame(implementation, model.methodCall(expression)?.symbol?.declaration)
     }
 
     @Test fun undeclaredVariableHasExactSourcePosition() {
@@ -191,6 +307,12 @@ class SemanticAnalyzerTest {
     @Test fun returnTypeMismatchRejected() { invalid("class A is method f : Integer is return true end end", "Return type mismatch: expected Integer, found Boolean") }
     @Test fun emptyReturnFromValueMethodRejected() { invalid("class A is method f : Integer is return end end", "Return requires a value of type Integer") }
     @Test fun valueReturnFromVoidMethodRejected() { invalid("class A is method f is return 1 end end", "Method without a return type cannot return a value") }
+    @Test fun voidArrowCallingVoidMethodRejected() {
+        invalid("class A is method v is end method f => v() end", "Method without a return type cannot return a value")
+    }
+    @Test fun explicitReturnOfVoidCallFromVoidMethodRejected() {
+        invalid("class A is method v is end method f is return v() end end", "Method without a return type cannot return a value")
+    }
     @Test fun valueReturnFromConstructorRejected() { invalid(body("return 1"), "Constructor cannot return a value") }
     @Test fun emptyReturnFromConstructorAccepted() { valid(body("return")) }
     @Test fun emptyReturnFromVoidMethodAccepted() { valid("class A is method f is return end end") }

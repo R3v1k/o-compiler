@@ -13,6 +13,11 @@ class SemanticAnalyzer {
         private val diagnostics = mutableListOf<SemanticDiagnostic>()
         private val classes = Builtins.classes()
         private val expressionTypes = IdentityHashMap<Expr, OType>()
+        private val methodCalls = IdentityHashMap<Expr, ResolvedMethod>()
+        private val constructorCalls = IdentityHashMap<Call, ResolvedConstructor>()
+        private val fieldAccesses = IdentityHashMap<Expr, ResolvedField>()
+        private val assignmentFields = IdentityHashMap<Assignment, ResolvedField>()
+        private val classReferences = IdentityHashMap<Name, Boolean>()
         private val methodSymbols = IdentityHashMap<MethodDecl, MethodSymbol>()
         private val constructorSymbols = IdentityHashMap<ConstructorDecl, ConstructorSymbol>()
         private val typeRelations by lazy { SemanticModel(emptyMap(), classes.mapValues { it.value.baseName }) }
@@ -46,7 +51,10 @@ class SemanticAnalyzer {
             ), model)
         }
 
-        private fun model() = SemanticModel(expressionTypes, classes.mapValues { it.value.baseName })
+        private fun model() = SemanticModel(
+            expressionTypes, classes.mapValues { it.value.baseName }, classes,
+            methodCalls, constructorCalls, fieldAccesses, assignmentFields, classReferences.keys
+        )
 
         private fun error(node: Node, message: String) {
             diagnostics += SemanticDiagnostic(message, node.line, node.column)
@@ -166,11 +174,14 @@ class SemanticAnalyzer {
             return result
         }
 
-        private fun methods(type: OType, name: String): List<MethodSymbol> {
+        private fun methods(type: OType, name: String): List<ResolvedMethod> {
             val seen = mutableSetOf<List<OType>>()
-            return lineage(type).flatMap { it.methods }.filter { it.name == name }.map {
-                it.copy(parameters = it.parameters.map { parameter -> Builtins.specialize(parameter, type) },
-                    returnType = Builtins.specialize(it.returnType, type))
+            return lineage(type).flatMap { owner ->
+                owner.methods.filter { it.name == name }.map { method ->
+                    ResolvedMethod(owner.name, method,
+                        method.parameters.map { parameter -> Builtins.specialize(parameter, type) },
+                        Builtins.specialize(method.returnType, type))
+                }
             }.filter { seen.add(it.parameters) }
         }
 
@@ -229,7 +240,11 @@ class SemanticAnalyzer {
                 null -> Unit
                 is MethodBody.Arrow -> {
                     val type = infer(body.expr, context)
-                    checkReturn(type, symbol.returnType, body.expr, constructor = false)
+                    // An arrow is shorthand for an explicit return with an expression,
+                    // even when that expression happens to call a void method.
+                    if (symbol.returnType == OType.VOID) {
+                        error(body.expr, "Method without a return type cannot return a value")
+                    } else checkReturn(type, symbol.returnType, body.expr, constructor = false)
                 }
                 is MethodBody.Block -> {
                     analyzeBody(body.statements, context)
@@ -260,6 +275,9 @@ class SemanticAnalyzer {
                         val variable = context.scope.lookup(statement.name)
                         val member = if (variable == null) field(OType(context.owner.name), statement.name) else null
                         val expected = variable?.type ?: member?.let { fieldType(it, statement, context) }
+                        if (member != null && expected != null) {
+                            assignmentFields[statement] = ResolvedField(member.owner.name, statement.name, expected, false)
+                        }
                         val actual = requireValue(statement.value, context)
                         if (expected == null) error(statement, "Undefined variable '${statement.name}'")
                         else if (!typeRelations.isAssignable(expected, actual)) {
@@ -333,7 +351,7 @@ class SemanticAnalyzer {
                 is BoolLit -> OType.BOOLEAN
                 is This -> OType(context.owner.name)
                 is Name -> inferName(expression, context)
-                is MemberAccess -> inferMember(expression, emptyList(), false, context)
+                is MemberAccess -> inferMember(expression, emptyList(), false, context, expression)
                 is Call -> inferCall(expression, context)
             }
             expressionTypes[expression] = type
@@ -344,7 +362,11 @@ class SemanticAnalyzer {
             val identifier = name.type.name
             if (name.type.typeArgs.isEmpty()) {
                 context.scope.lookup(identifier)?.let { return it.type }
-                field(OType(context.owner.name), identifier)?.let { return fieldType(it, name, context) }
+                field(OType(context.owner.name), identifier)?.let {
+                    val type = fieldType(it, name, context)
+                    fieldAccesses[name] = ResolvedField(it.owner.name, identifier, type, false)
+                    return type
+                }
                 if (methods(OType(context.owner.name), identifier).isNotEmpty()) {
                     return resolveMethod(OType(context.owner.name), identifier, emptyList(), name)
                 }
@@ -359,7 +381,7 @@ class SemanticAnalyzer {
         private fun inferCall(call: Call, context: Context): OType {
             val arguments = call.args.map { requireValue(it, context) }
             return when (val callee = call.callee) {
-                is MemberAccess -> inferMember(callee, arguments, true, context)
+                is MemberAccess -> inferMember(callee, arguments, true, context, call)
                 is Name -> {
                     val identifier = callee.type.name
                     if (callee.type.typeArgs.isEmpty() &&
@@ -373,10 +395,15 @@ class SemanticAnalyzer {
                         if (type == OType.ERROR || OType.ERROR in arguments) OType.ERROR
                         else {
                             val candidates = classes.getValue(identifier).constructors.map { constructor ->
-                                constructor.parameters.map { Builtins.specialize(it, type) }
+                                ResolvedConstructor(type, constructor.parameters.map { Builtins.specialize(it, type) }, constructor)
                             }
-                            resolveOverload("Constructor '$type'", candidates, arguments, call)
-                            type
+                            val selected = resolveOverload("Constructor '$type'", candidates.map { it.parameters }, arguments, call)
+                            if (selected == null) OType.ERROR else {
+                                constructorCalls[call] = candidates[selected]
+                                expressionTypes[callee] = type
+                                classReferences[callee] = true
+                                type
+                            }
                         }
                     } else {
                         error(callee, "Undefined method or class '$identifier'")
@@ -391,17 +418,19 @@ class SemanticAnalyzer {
             }
         }
 
-        private fun inferMember(access: MemberAccess, arguments: List<OType>, called: Boolean, context: Context): OType {
+        private fun inferMember(access: MemberAccess, arguments: List<OType>, called: Boolean, context: Context, expression: Expr): OType {
             val className = access.target as? Name
             if (className != null && className.type.typeArgs.isEmpty() &&
                 context.scope.lookup(className.type.name) == null && field(OType(context.owner.name), className.type.name) == null &&
                 methods(OType(context.owner.name), className.type.name).isEmpty()) {
                 Builtins.constant(className.type.name, access.name)?.let { type ->
                     expressionTypes[className] = OType(className.type.name)
+                    classReferences[className] = true
                     if (called) {
                         error(access, "Field '${access.name}' is not callable")
                         return OType.ERROR
                     }
+                    fieldAccesses[expression] = ResolvedField(className.type.name, access.name, type, true)
                     return type
                 }
             }
@@ -412,10 +441,19 @@ class SemanticAnalyzer {
                 return OType.ERROR
             }
             if (!called) {
-                field(receiver, access.name)?.let { return fieldType(it, access, context) }
-                lineage(receiver).firstNotNullOfOrNull { Builtins.constant(it.name, access.name) }?.let { return it }
+                field(receiver, access.name)?.let {
+                    val type = fieldType(it, access, context)
+                    fieldAccesses[expression] = ResolvedField(it.owner.name, access.name, type, false)
+                    return type
+                }
+                lineage(receiver).firstNotNullOfOrNull { owner ->
+                    Builtins.constant(owner.name, access.name)?.let { ResolvedField(owner.name, access.name, it, true) }
+                }?.let {
+                    fieldAccesses[expression] = it
+                    return it.type
+                }
             }
-            return resolveMethod(receiver, access.name, arguments, access)
+            return resolveMethod(receiver, access.name, arguments, expression)
         }
 
         private fun resolveMethod(receiver: OType, name: String, arguments: List<OType>, node: Node): OType {
@@ -427,6 +465,7 @@ class SemanticAnalyzer {
             }
             val index = resolveOverload("Method '$name' on type $receiver", candidates.map { it.parameters }, arguments, node)
                 ?: return OType.ERROR
+            if (node is Expr) methodCalls[node] = candidates[index]
             return candidates[index].returnType
         }
 

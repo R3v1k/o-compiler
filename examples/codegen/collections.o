@@ -1,0 +1,11 @@
+class Main is
+    method result : Integer is
+        var values : Array[Integer](3)
+        values.set(1, 10)
+        values.set(2, 20)
+        values.set(3, 30)
+        var snapshot : values.toList()
+        values.set(1, 99)
+        return snapshot.head().Plus(snapshot.tail().head()).Plus(values.get(3))
+    end
+end

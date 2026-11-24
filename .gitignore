@@ -48,3 +48,5 @@ bin/
 # use the same extension, so keep them tracked explicitly.
 !examples/*.o
 !tests/*.o
+
+!examples/**/*.o

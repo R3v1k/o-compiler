@@ -1,0 +1,12 @@
+class Base is
+    method value : Integer => 1
+    method self : Base => this
+end
+class Derived extends Base is
+    method value : Integer => 42
+    method self : Derived => this
+end
+class Main is
+    method dispatch(item: Base) : Integer => item.self().value()
+    method result : Integer => this.dispatch(Derived())
+end

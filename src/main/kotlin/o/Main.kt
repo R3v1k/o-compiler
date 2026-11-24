@@ -21,7 +21,10 @@ private data class CliOptions(
     val analyze: Boolean,
     val optimize: Boolean,
     val before: Boolean,
-    val passes: Set<OptimizationPass>
+    val after: Boolean,
+    val passes: Set<OptimizationPass>,
+    val compile: Boolean, val run: Boolean, val output: String?, val entry: String?,
+    val runnerArgs: List<String>
 )
 
 private class CompilerCli(private val out: PrintStream) {
@@ -43,6 +46,7 @@ private class CompilerCli(private val out: PrintStream) {
             return 1
         }
         val title = when {
+            options.compile -> "O LANGUAGE JVM COMPILER"
             options.tokens -> "O LANGUAGE LEXER"
             options.optimize -> "O LANGUAGE AST OPTIMIZER"
             options.analyze -> "O LANGUAGE SEMANTIC ANALYZER"
@@ -60,7 +64,7 @@ private class CompilerCli(private val out: PrintStream) {
                 out.println("  AST BEFORE")
                 printTree(original)
             }
-            if (options.analyze || options.optimize) {
+            if (options.analyze || options.optimize || options.compile) {
                 val analysis = SemanticAnalyzer().analyze(original)
                 if (!analysis.isSuccess) {
                     for (diagnostic in analysis.diagnostics) {
@@ -72,15 +76,36 @@ private class CompilerCli(private val out: PrintStream) {
                 out.println("  Semantic analysis successful.")
                 out.println()
             }
-            if (options.optimize) {
-                val optimized = Optimizer().optimize(original, options.passes)
+            val program = if (options.optimize) Optimizer().optimize(original, options.passes) else original
+            if (options.compile) {
+                if (options.after) { out.println("  AST AFTER"); printTree(program) }
+                val output = ProgramCompiler().compile(program,
+                    File(options.output ?: "build/o-output/${file.nameWithoutExtension}").toPath(), file.name)
+                out.println("  Compiled ${output.classNames.size} classes to ${output.directory}")
+                if (options.run) {
+                    val entry = options.entry ?: program.classes.firstOrNull { it.name == "Main" }?.name
+                        ?: program.classes.firstOrNull()?.name
+                        ?: throw IOException("Cannot run an empty program")
+                    val command = listOf(File(System.getProperty("java.home"), "bin/java").path,
+                        "-Xverify:all", "-cp", output.directory.toString(), "o.runtime.Runner", entry) + options.runnerArgs
+                    val process = ProcessBuilder(command).redirectErrorStream(true).start()
+                    process.inputStream.bufferedReader().useLines { lines -> lines.forEach(out::println) }
+                    return process.waitFor().let { if (it == 0) 0 else 1 }
+                }
+            } else if (options.optimize) {
                 out.println("  Passes: " + options.passes.joinToString(", ") { it.cliName })
                 out.println("  AST AFTER")
-                printTree(optimized)
+                printTree(program)
             } else if (!options.analyze && !options.before) {
                 printTree(original)
             }
             return 0
+        } catch (e: IOException) {
+            out.println("  COMPILATION ERROR  ${e.message}")
+        } catch (e: CodeGenerationException) {
+            printSourceError("CODE GENERATION ERROR", file, source, e.line, e.column, e.message)
+        } catch (e: SemanticException) {
+            e.diagnostics.forEach { printSourceError("SEMANTIC ERROR", file, source, it.line, it.column, it.message) }
         } catch (e: LexerException) {
             printSourceError("LEXICAL ERROR", file, source, e.line, e.column, e.message)
         } catch (e: ParseException) {
@@ -92,10 +117,22 @@ private class CompilerCli(private val out: PrintStream) {
     private fun parseOptions(args: Array<String>): CliOptions? {
         val flags = mutableSetOf<String>()
         val paths = mutableListOf<String>()
+        var output: String? = null
+        var entry: String? = null
+        val runnerArgs = mutableListOf<String>()
         var requestedPasses: Set<OptimizationPass>? = null
         for (arg in args) {
             when {
-                arg in setOf("--tokens", "--analyze", "--optimize", "--ast-before", "--ast-after") -> flags.add(arg)
+                arg in setOf("--tokens", "--analyze", "--optimize", "--ast-before", "--ast-after", "--compile", "--run") -> flags.add(arg)
+                arg.startsWith("--out=") -> {
+                    if (output != null || arg.substringAfter('=').isEmpty()) return usageError("provide --out once with a directory")
+                    output = arg.substringAfter('=')
+                }
+                arg.startsWith("--entry=") -> {
+                    if (entry != null || arg.substringAfter('=').isEmpty()) return usageError("provide --entry once with a class")
+                    entry = arg.substringAfter('=')
+                }
+                arg.startsWith("--arg=") || arg.startsWith("--method=") || arg.startsWith("--method-arg=") -> runnerArgs.add(arg)
                 arg.startsWith("--passes=") -> {
                     if (requestedPasses != null) return usageError("--passes may be provided once")
                     val names = arg.substringAfter('=').split(',')
@@ -109,6 +146,9 @@ private class CompilerCli(private val out: PrintStream) {
                 else -> paths.add(arg)
             }
         }
+        val compile = "--compile" in flags || "--run" in flags
+        if (output != null && !compile) return usageError("--out requires --compile or --run")
+        if ((entry != null || runnerArgs.isNotEmpty()) && "--run" !in flags) return usageError("entry and execution arguments require --run")
         if (paths.size != 1) return usageError("provide exactly one source file")
         if ("--tokens" in flags && (flags.size > 1 || requestedPasses != null)) {
             return usageError("--tokens must be used on its own with a source file")
@@ -116,8 +156,8 @@ private class CompilerCli(private val out: PrintStream) {
         val optimize = "--optimize" in flags || "--ast-after" in flags
         if (requestedPasses != null && !optimize) return usageError("--passes requires --optimize or --ast-after")
         return CliOptions(paths.single(), "--tokens" in flags, "--analyze" in flags, optimize,
-            "--ast-before" in flags,
-            requestedPasses ?: OptimizationPass.entries.toSet())
+            "--ast-before" in flags, "--ast-after" in flags,
+            requestedPasses ?: OptimizationPass.entries.toSet(), compile, "--run" in flags, output, entry, runnerArgs)
     }
 
     private fun usageError(message: String): CliOptions? {
@@ -128,7 +168,7 @@ private class CompilerCli(private val out: PrintStream) {
 
     private fun printUsage() {
         out.println()
-        out.println("  O language compiler front end (lexer, parser, semantic analysis, AST optimization)")
+        out.println("  O language compiler (lexer, parser, semantic analysis, optimization, JVM code generation)")
         out.println("  usage: o-compiler [options] <file.o>")
         out.println("    --tokens       print tokens (standalone mode)")
         out.println("    --analyze      validate symbols, types, overloads, returns and inheritance")
@@ -136,6 +176,13 @@ private class CompilerCli(private val out: PrintStream) {
         out.println("    --ast-before   print original AST (default when no analysis mode is selected)")
         out.println("    --ast-after    validate, optimize and print optimized AST")
         out.println("    --passes=fold,conditional,unreachable,unused  select optimization passes")
+        out.println("    --compile      emit Jasmin, JVM classes and standalone runtime")
+        out.println("    --run          compile and execute in a fresh JVM with verification")
+        out.println("    --out=DIR      output directory (default build/o-output/<source-name>)")
+        out.println("    --entry=CLASS  entry class (default Main or first declared class)")
+        out.println("    --arg=VALUE    constructor argument; repeat for multiple arguments")
+        out.println("    --method=NAME  invoke a method and print its returned value")
+        out.println("    --method-arg=VALUE  method argument; numeric/Boolean or Type:value")
         out.println("    --help, -h     show this help")
         out.println()
         out.println("  ./gradlew run --args=\"--analyze examples/semantic_valid.o\"")
