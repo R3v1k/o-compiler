@@ -25,9 +25,12 @@ object JvmNames {
      * arguments while erasing to the same JVM class. The lexer excludes `$`,
      * making this injective encoding disjoint from source method identifiers.
      */
-    fun methodName(name: String, parameters: List<OType>): String =
-        if (parameters.any { it.arguments.isNotEmpty() }) name + "$" + parameters.joinToString("$") { encode(it) }
-        else name
+    fun methodName(name: String, parameters: List<OType>): String = when {
+        // Object declares these zero-argument monitor methods final.
+        parameters.isEmpty() && name in setOf("wait", "notify", "notifyAll") -> name + "$"
+        parameters.any { it.arguments.isNotEmpty() } -> name + "$" + parameters.joinToString("$") { encode(it) }
+        else -> name
+    }
 
     private fun encode(type: OType): String =
         "${type.name.length}_${type.name}_${type.arguments.size}" + type.arguments.joinToString("") { "$" + encode(it) }

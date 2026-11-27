@@ -162,10 +162,11 @@ class CodeGenerator {
                                 expression(statement.value)
                                 code.emit("astore $slot", -1)
                             } else {
-                                val field = findField(statement.name, statement)
+                                val field = model.assignmentField(statement)
+                                    ?: fail(statement, "Unresolved assignment target '${statement.name}'")
                                 code.emit("aload_0", 1)
                                 expression(statement.value)
-                                code.emit("putfield ${JvmNames.internalName(field.owner.name)}/${statement.name} ${JvmNames.descriptor(field.type!!)}", -2)
+                                code.emit("putfield ${JvmNames.internalName(field.owner)}/${field.name} ${JvmNames.descriptor(field.type)}", -2)
                             }
                         }
                         is Return -> {
@@ -288,14 +289,6 @@ class CodeGenerator {
                 }
             }
 
-            private fun findField(name: String, at: Node): FieldSymbol {
-                var current: ClassSymbol? = owner
-                while (current != null) {
-                    current.fields[name]?.let { return it }
-                    current = current.baseName?.let(model.classes::get)
-                }
-                fail(at, "Unresolved assignment target '$name'")
-            }
         }
 
         private fun fail(node: Node, message: String): Nothing = throw CodeGenerationException(message, node.line, node.column)

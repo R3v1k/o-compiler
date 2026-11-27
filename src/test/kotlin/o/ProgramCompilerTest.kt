@@ -38,6 +38,15 @@ class ProgramCompilerTest {
         result(File("examples/codegen/collections.o").readText(), "60")
     @Test fun covariantBridgesPreserveDynamicDispatch() =
         result(File("examples/codegen/inheritance.o").readText(), "42")
+    @Test fun methodsNamedAfterJvmMonitorOperationsRunNormally() = result("""
+        class Main is
+            var count : 0
+            method wait is count := count.Plus(1) end
+            method notify is count := count.Plus(2) end
+            method notifyAll is count := count.Plus(4) end
+            method result : Integer is this.wait() this.notify() this.notifyAll() return count end
+        end
+    """, "7")
     @Test fun recursionAndReturnBranchesVerify() = result("""
         class Main is
             method factorial(n: Integer) : Integer is
@@ -173,7 +182,7 @@ class ProgramCompilerTest {
         val status = runCompiler(arrayOf("--run", "--optimize", "--out=$directory", "--entry=Main",
             "--method=result", "--method-arg=10", "examples/codegen/fibonacci.o"), PrintStream(buffer))
         assertEquals(0, status, buffer.toString())
-        assertContains(buffer.toString(), "\n55\n")
+        assertContains(buffer.toString().lines(), "55")
         assertTrue(Files.isRegularFile(directory.resolve("o/generated/Main.class")))
         assertTrue(Files.isRegularFile(directory.resolve("o/generated/Main.j")))
     }
