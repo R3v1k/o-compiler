@@ -842,7 +842,7 @@ need the declarations of the whole program and belong to semantic analysis
 
 ---
 
-## 13. Why a hand-written recursive-descent parser
+## 13 Why a hand-written recursive-descent parser
 
 The reasons that ruled out a lexer generator in phase 1 (section 2) apply
 again, and more strongly. A parser generator (ANTLR, CUP, Bison) would have to
